@@ -1,0 +1,409 @@
+import numpy as np
+import csv
+from scipy.special import erfc
+from tqdm import tqdm
+from numba import njit
+
+from ldpc.encoder.ieee802_11_encoder import EncoderWiFi
+from ldpc.wifi_spec_codes import WiFiSpecCode
+from ldpc.decoder import LogSpaDecoder
+
+# =========================================================
+# CANAL
+# =========================================================
+
+def bpsk(bits):
+    return 1 - 2 * bits
+
+def awgn(x, sigma):
+    return x + sigma * np.random.randn(*x.shape)
+
+def llr(y, sigma2):
+    return 2 * y / sigma2
+
+
+# =========================================================
+# HARD DECISION LDPC (Otimizado com Numba)
+# =========================================================
+
+@njit
+def hard_decision_ldpc(m, n, check_to_var_pad, hard_bits, max_iter=10):
+    x = hard_bits.copy()
+
+    for _ in range(max_iter):
+        syndrome = np.zeros(m, dtype=np.int64)
+        all_zero = True
+        
+        for i in range(m):
+            syn = 0
+            for j_idx in range(check_to_var_pad.shape[1]):
+                j = check_to_var_pad[i, j_idx]
+                if j != -1:
+                    syn += x[j]
+            syndrome[i] = syn % 2
+            if syndrome[i] != 0:
+                all_zero = False
+
+        if all_zero:
+            break
+
+        error_count = np.zeros(n, dtype=np.int64)
+        for i in range(m):
+            if syndrome[i] == 1:
+                for j_idx in range(check_to_var_pad.shape[1]):
+                    j = check_to_var_pad[i, j_idx]
+                    if j != -1:
+                        error_count[j] += 1
+
+        max_err = 0
+        for j in range(n):
+            if error_count[j] > max_err:
+                max_err = error_count[j]
+
+        threshold = max_err / 2.0
+        for j in range(n):
+            if error_count[j] > threshold:
+                x[j] ^= 1
+
+    return x
+
+
+# =========================================================
+# MIN-SUM CLÁSSICO (Otimizado com Numba)
+# =========================================================
+
+@njit
+def min_sum(m, n, llr_in, check_to_var_pad, var_to_check_pad, max_iter=20):
+    q = np.zeros((m, n))
+    for i in range(m):
+        for j in range(n):
+            q[i, j] = llr_in[j]
+            
+    r = np.zeros((m, n))
+
+    for _ in range(max_iter):
+        for i in range(m):
+            for j_idx in range(check_to_var_pad.shape[1]):
+                j = check_to_var_pad[i, j_idx]
+                if j == -1: continue
+
+                sign_prod = 1.0
+                min_val = 1e12 
+                
+                for other_j_idx in range(check_to_var_pad.shape[1]):
+                    other_j = check_to_var_pad[i, other_j_idx]
+                    if other_j == -1 or other_j == j: continue
+                    
+                    val = q[i, other_j]
+                    if val < 0:
+                        sign_prod *= -1.0
+                        
+                    abs_val = abs(val)
+                    if abs_val < min_val:
+                        min_val = abs_val
+                        
+                r[i, j] = sign_prod * min_val
+
+        for j in range(n):
+            for i_idx in range(var_to_check_pad.shape[1]):
+                i = var_to_check_pad[j, i_idx]
+                if i == -1: continue
+
+                sum_val = 0.0
+                for other_i_idx in range(var_to_check_pad.shape[1]):
+                    other_i = var_to_check_pad[j, other_i_idx]
+                    if other_i == -1 or other_i == i: continue
+                    sum_val += r[other_i, j]
+                    
+                q[i, j] = llr_in[j] + sum_val
+
+        est = np.zeros(n, dtype=np.int64)
+        for j in range(n):
+            total_r = 0.0
+            for i_idx in range(var_to_check_pad.shape[1]):
+                i = var_to_check_pad[j, i_idx]
+                if i != -1:
+                    total_r += r[i, j]
+            if llr_in[j] + total_r < 0:
+                est[j] = 1
+
+        all_zero = True
+        for i in range(m):
+            syn = 0
+            for j_idx in range(check_to_var_pad.shape[1]):
+                j = check_to_var_pad[i, j_idx]
+                if j != -1:
+                    syn += est[j]
+            if syn % 2 != 0:
+                all_zero = False
+                break
+                
+        if all_zero:
+            break
+
+    return est
+
+
+# =========================================================
+# NORMALIZED MIN-SUM (Corrigido e Otimizado com Numba)
+# =========================================================
+
+@njit
+def norm_min_sum(m, n, llr_in, check_to_var_pad, var_to_check_pad, alpha=0.75, max_iter=20):
+    q = np.zeros((m, n))
+    for i in range(m):
+        for j in range(n):
+            q[i, j] = llr_in[j]
+            
+    r = np.zeros((m, n))
+
+    for _ in range(max_iter):
+        for i in range(m):
+            for j_idx in range(check_to_var_pad.shape[1]):
+                j = check_to_var_pad[i, j_idx]
+                if j == -1: continue
+
+                sign_prod = 1.0
+                min_val = 1e12
+                
+                for other_j_idx in range(check_to_var_pad.shape[1]):
+                    other_j = check_to_var_pad[i, other_j_idx]
+                    if other_j == -1 or other_j == j: continue
+                    
+                    val = q[i, other_j]
+                    if val < 0:
+                        sign_prod *= -1.0
+                        
+                    abs_val = abs(val)
+                    if abs_val < min_val:
+                        min_val = abs_val
+                        
+                r[i, j] = sign_prod * (alpha * min_val)
+
+        for j in range(n):
+            for i_idx in range(var_to_check_pad.shape[1]):
+                i = var_to_check_pad[j, i_idx]
+                if i == -1: continue
+
+                sum_val = 0.0
+                for other_i_idx in range(var_to_check_pad.shape[1]):
+                    other_i = var_to_check_pad[j, other_i_idx]
+                    if other_i == -1 or other_i == i: continue
+                    sum_val += r[other_i, j]
+                    
+                q[i, j] = llr_in[j] + sum_val
+
+        est = np.zeros(n, dtype=np.int64)
+        for j in range(n):
+            total_r = 0.0
+            for i_idx in range(var_to_check_pad.shape[1]):
+                i = var_to_check_pad[j, i_idx]
+                if i != -1:
+                    total_r += r[i, j]
+            if llr_in[j] + total_r < 0:
+                est[j] = 1
+
+        all_zero = True
+        for i in range(m):
+            syn = 0
+            for j_idx in range(check_to_var_pad.shape[1]):
+                j = check_to_var_pad[i, j_idx]
+                if j != -1:
+                    syn += est[j]
+            if syn % 2 != 0:
+                all_zero = False
+                break
+                
+        if all_zero:
+            break
+
+    return est
+
+
+# =========================================================
+# SIMULAÇÃO DE NÍVEL ACADÊMICO
+# =========================================================
+
+def simulate():
+    # Semente para reprodutibilidade científica
+    np.random.seed(42)
+
+    enc = EncoderWiFi(WiFiSpecCode.N1296_R12)
+
+    if hasattr(enc.h, "toarray"):
+        H = enc.h.toarray()
+    else:
+        H = np.array(enc.h)
+
+    M, N = H.shape
+    K = enc.k
+    R = K / N
+
+    print(f"--- Iniciando Simulação ---")
+    print(f"IEEE 802.11n QC-LDPC (N={N}, K={K}, M={M}, R={R:.3f})")
+
+    # =====================================================
+    # PREPARANDO AS MATRIZES PARA O NUMBA
+    # =====================================================
+    max_dc = max(np.sum(H[i, :]) for i in range(M))
+    max_dv = max(np.sum(H[:, j]) for j in range(N))
+
+    check_to_var_pad = np.full((M, int(max_dc)), -1, dtype=np.int64)
+    for i in range(M):
+        idx = np.where(H[i, :] == 1)[0]
+        check_to_var_pad[i, :len(idx)] = idx
+
+    var_to_check_pad = np.full((N, int(max_dv)), -1, dtype=np.int64)
+    for j in range(N):
+        idx = np.where(H[:, j] == 1)[0]
+        var_to_check_pad[j, :len(idx)] = idx
+
+    # Warm-up do JIT do Numba
+    _dummy_bits = np.zeros(N, dtype=np.int64)
+    _dummy_llr = np.zeros(N, dtype=np.float64)
+    _ = hard_decision_ldpc(M, N, check_to_var_pad, _dummy_bits, 1)
+    _ = min_sum(M, N, _dummy_llr, check_to_var_pad, var_to_check_pad, 1)
+    _ = norm_min_sum(M, N, _dummy_llr, check_to_var_pad, var_to_check_pad, 0.75, 1)
+
+    spa_decoder = LogSpaDecoder(
+        h=enc.h,
+        max_iter=20,
+        decoder_type="BP"
+    )
+
+    # =====================================================
+    # PARÂMETROS ACADÊMICOS (Resolução e Confiança)
+    # =====================================================
+    snr_db_range = np.arange(0, 7, 1)
+
+    target_frame_errors = 100 
+    min_frames = 500           
+    max_frames = 50000        
+
+    algorithms = ["Uncoded", "Hard", "MS", "NMS", "SPA"]
+    
+    ber = {k: [] for k in algorithms}
+    fer = {k: [] for k in algorithms}
+
+    pbar = tqdm(desc="Simulação LDPC", dynamic_ncols=True, ascii=True)
+
+    # =====================================================
+    # LOOP PRINCIPAL
+    # =====================================================
+    for snr_db in snr_db_range:
+
+        ebno = 10 ** (snr_db / 10)
+        sigma2 = 1 / (2 * R * ebno)
+        sigma = np.sqrt(sigma2)
+
+        err_bits = {k: 0 for k in algorithms}
+        err_frames = {k: 0 for k in algorithms}
+        total_bits = 0
+        frame_count = 0
+
+        while (
+            frame_count < max_frames and
+            (frame_count < min_frames or err_frames["SPA"] < target_frame_errors)
+        ):
+            bits = np.random.randint(0, 2, K)
+            codeword = enc.encode(bits)
+
+            tx = bpsk(codeword)
+            y = awgn(tx, sigma)
+            llr_vals = llr(y, sigma2)
+
+            def track_metrics(algo_name, estimated_bits):
+                b_errs = np.sum(bits != estimated_bits)
+                err_bits[algo_name] += b_errs
+                if b_errs > 0:
+                    err_frames[algo_name] += 1
+
+            unc = (y[:K] < 0).astype(int)
+            track_metrics("Uncoded", unc)
+
+            hard_input = (y < 0).astype(np.int64)
+            hard_est = hard_decision_ldpc(M, N, check_to_var_pad, hard_input)
+            track_metrics("Hard", hard_est[:K])
+
+            ms = min_sum(M, N, llr_vals, check_to_var_pad, var_to_check_pad)
+            track_metrics("MS", ms[:K])
+
+            nms = norm_min_sum(M, N, llr_vals, check_to_var_pad, var_to_check_pad)
+            track_metrics("NMS", nms[:K])
+
+            spa_est, _, _, _, _, _ = spa_decoder.decode(llr_vals)
+            track_metrics("SPA", spa_est[:K])
+
+            total_bits += K
+            frame_count += 1
+            pbar.update(1)
+
+            if frame_count % 50 == 0:
+                pbar.set_postfix({
+                    "SNR": f"{snr_db:.2f}",
+                    "Frames": frame_count,
+                    "SPA_FERR": err_frames["SPA"]
+                })
+
+        for k in algorithms:
+            ber_val = err_bits[k] / total_bits
+            fer_val = err_frames[k] / frame_count
+            ber[k].append(ber_val if ber_val > 0 else np.nan)
+            fer[k].append(fer_val if fer_val > 0 else np.nan)
+
+        print(
+            f"\n[SNR={snr_db:.2f} dB] Frames: {frame_count} | "
+            f"BER_MS: {ber['MS'][-1]:.2e} | "
+            f"BER_NMS: {ber['NMS'][-1]:.2e} | "
+            f"BER_SPA: {ber['SPA'][-1]:.2e}"
+        )
+
+    pbar.close()
+
+    # =====================================================
+    # TEORIA BPSK
+    # =====================================================
+    EbN0 = 10 ** (snr_db_range / 10)
+    ber_theory = 0.5 * erfc(np.sqrt(EbN0))
+
+    # =====================================================
+    # EXPORTAÇÃO PARA CSV (Substituindo os Gráficos)
+    # =====================================================
+    filename = "resultados_ldpc.csv"
+    
+    print(f"\n--- Exportando dados para {filename} ---")
+    
+    with open(filename, mode='w', newline='') as csv_file:
+        writer = csv.writer(csv_file, delimiter=',')
+        
+        # 1. Montagem do Cabeçalho
+        header = ["SNR_dB", "BER_Theory"]
+        for algo in algorithms:
+            header.append(f"BER_{algo}")
+        for algo in algorithms:
+            header.append(f"FER_{algo}")
+        writer.writerow(header)
+        
+        # 2. Gravação das Linhas de Dados
+        for i in range(len(snr_db_range)):
+            row = [
+                f"{snr_db_range[i]:.2f}", 
+                f"{ber_theory[i]:.6e}"
+            ]
+            
+            # Adicionando os valores de BER
+            for algo in algorithms:
+                val = ber[algo][i]
+                row.append(f"{val:.6e}" if not np.isnan(val) else "NaN")
+                
+            # Adicionando os valores de FER
+            for algo in algorithms:
+                val = fer[algo][i]
+                row.append(f"{val:.6e}" if not np.isnan(val) else "NaN")
+                
+            writer.writerow(row)
+            
+    print(f"✅ Arquivo '{filename}' gerado com sucesso no diretório atual!")
+
+if __name__ == "__main__":
+    simulate()
